@@ -26,7 +26,14 @@ def create_runtime_adapter() -> RuntimeAdapter:
     return AppServerWebSocketAdapter(os.getenv("ZENBAR_APP_SERVER_WS_URL", "ws://127.0.0.1:18765"))
 
 
-ENGINE_LABELS = {"codex": "Codex", "antigravity": "Antigravity", "grok": "Grok", "claude": "Claude"}
+ENGINE_LABELS = {
+    "codex": "Codex",
+    "antigravity": "Antigravity",
+    "grok": "Grok",
+    "claude": "Claude",
+    "claude_api": "Claude (API 키)",
+    "claude_oauth": "Claude (OAuth)",
+}
 
 
 def create_engine_adapters() -> tuple[dict[str, RuntimeAdapter], str]:
@@ -45,7 +52,7 @@ def create_engine_adapters() -> tuple[dict[str, RuntimeAdapter], str]:
     mode = os.getenv("ZENBAR_RUNTIME_MODE", "app_server_ws")
     if mode == "mock":
         mock = MockRuntimeAdapter()
-        return {"codex": mock, "antigravity": mock, "grok": mock, "claude": mock}, "codex"
+        return dict.fromkeys(ENGINE_LABELS, mock), "codex"
 
     from ..antigravity_adapter import AntigravityCliAdapter  # deferred: avoids a module-level circular import
     from ..claude_adapter import ClaudeCliAdapter  # deferred: avoids a module-level circular import
@@ -56,6 +63,8 @@ def create_engine_adapters() -> tuple[dict[str, RuntimeAdapter], str]:
         "antigravity": AntigravityCliAdapter(),
         "grok": GrokCliAdapter(),
         "claude": ClaudeCliAdapter(),
+        "claude_api": ClaudeCliAdapter(auth="api"),
+        "claude_oauth": ClaudeCliAdapter(auth="oauth"),
     }
     default_engine = {"antigravity_cli": "antigravity", "grok_cli": "grok", "claude_cli": "claude"}.get(mode, "codex")
     return adapters, default_engine

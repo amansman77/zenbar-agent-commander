@@ -1,9 +1,14 @@
 import asyncio
+import json
 import os
+from unittest.mock import AsyncMock, Mock
+
+import pytest
 
 os.environ.setdefault("ZENBAR_RUNTIME_MODE", "mock")
 
 from app.claude_adapter import KNOWN_MODELS, ClaudeCliAdapter, _ClaudeSession, _parse_usage_output
+from app.schemas import RuntimeStartRequest
 
 
 def _session(execution_mode: str = "execute") -> _ClaudeSession:
@@ -25,6 +30,130 @@ def test_list_collaboration_modes_advertises_real_plan_support():
     # (--permission-mode plan), confirmed live to leave files untouched.
     adapter = ClaudeCliAdapter()
     assert asyncio.run(adapter.list_collaboration_modes()) == ["plan"]
+
+
+def test_api_key_auth_overrides_conflicting_cli_env_without_affecting_login(monkeypatch, tmp_path):
+    key_file = tmp_path / "api-key"
+    key_file.write_text("test-api-key\n")
+    monkeypatch.setenv("ZENBAR_CLAUDE_API_KEY_FILE", str(key_file))
+    monkeypatch.setenv("ZENBAR_HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "login"))
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "test-oauth-token")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "test-bearer-token")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+    adapter = ClaudeCliAdapter(auth="api")
+    env = adapter._subprocess_env()
+    assert env["ANTHROPIC_API_KEY"] == "test-api-key"
+    assert env["CLAUDE_CONFIG_DIR"] == str(tmp_path / "claude-api")
+    assert env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] == "1"
+    assert "ZENBAR_CLAUDE_API_KEY_FILE" not in env
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in env
+    assert "ANTHROPIC_AUTH_TOKEN" not in env
+    assert "ANTHROPIC_BASE_URL" not in env
+    assert "CLAUDE_CODE_USE_BEDROCK" not in env
+
+    key_file.write_text("rotated-key")
+    assert adapter._subprocess_env()["ANTHROPIC_API_KEY"] == "rotated-key"
+    login_env = ClaudeCliAdapter()._subprocess_env()
+    assert login_env["CLAUDE_CODE_OAUTH_TOKEN"] == "test-oauth-token"
+    assert login_env["CLAUDE_CONFIG_DIR"] == str(tmp_path / "login")
+    assert "ANTHROPIC_API_KEY" not in login_env
+
+
+def test_oauth_uses_its_configured_token_and_session_directory(monkeypatch, tmp_path):
+    token_file = tmp_path / "oauth-token"
+    token_file.write_text("test-oauth-token\n")
+    monkeypatch.setenv("ZENBAR_CLAUDE_OAUTH_TOKEN_FILE", str(token_file))
+    monkeypatch.setenv("ZENBAR_HOME", str(tmp_path))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-api-key")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "inherited-oauth-token")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "test-bearer-token")
+    monkeypatch.setenv("CLAUDE_CODE_USE_VERTEX", "1")
+
+    env = ClaudeCliAdapter(auth="oauth")._subprocess_env()
+    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "test-oauth-token"
+    assert env["CLAUDE_CONFIG_DIR"] == str(tmp_path / "claude-oauth")
+    assert "ANTHROPIC_API_KEY" not in env
+    assert "ANTHROPIC_AUTH_TOKEN" not in env
+    assert "CLAUDE_CODE_USE_VERTEX" not in env
+    assert "ZENBAR_CLAUDE_OAUTH_TOKEN_FILE" not in env
+    assert ClaudeCliAdapter()._subprocess_env()["CLAUDE_CODE_OAUTH_TOKEN"] == "inherited-oauth-token"
+
+
+@pytest.mark.parametrize("mode_effective", [True, False])
+def test_oauth_waits_for_permission_mode_before_sending_prompt(mode_effective):
+    async def run():
+        adapter = ClaudeCliAdapter(auth="oauth")
+        stdin = Mock()
+        stdout = asyncio.StreamReader()
+
+        async def acknowledge_request():
+            frame = json.loads(stdin.write.call_args.args[0])
+            if frame["type"] == "control_request":
+                success = frame["request_id"] == "initialize" or mode_effective
+                response = {"request_id": frame["request_id"], "subtype": "success" if success else "error"}
+                stdout.feed_data((json.dumps({"type": "control_response", "response": response}) + "\n").encode())
+
+        stdin.drain = acknowledge_request
+        prompt = {"type": "user", "message": {"role": "user", "content": "Run tests"}}
+        if mode_effective:
+            await adapter._send_auto_prompt(stdin, stdout, prompt)
+        else:
+            with pytest.raises(RuntimeError, match="rejected set_permission_mode"):
+                await adapter._send_auto_prompt(stdin, stdout, prompt)
+
+        sent = [json.loads(call.args[0]) for call in stdin.write.call_args_list]
+        assert sent[0]["request"] == {"subtype": "initialize"}
+        assert sent[1]["request"] == {"subtype": "set_permission_mode", "mode": "auto"}
+        assert sent[2:] == ([prompt] if mode_effective else [])
+        stdin.close.assert_called_once()
+
+    asyncio.run(run())
+
+
+def test_api_key_session_reattaches_from_its_own_transcript(monkeypatch, tmp_path):
+    monkeypatch.setenv("ZENBAR_HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "login"))
+    request = RuntimeStartRequest(
+        task_id="task-1", title="Task", prompt="Start", model="opus", repo_path=str(tmp_path),
+        working_directory=str(tmp_path), default_branch="main", workspace_type="branch", workspace_ref="task/test",
+    )
+
+    async def run():
+        adapter = ClaudeCliAdapter(auth="api")
+        adapter._run_turn = AsyncMock()
+        first = await adapter.start_task(request)
+        second = await adapter.start_task(request)
+        assert first.session_id != second.session_id
+
+        projects = tmp_path / "claude-api" / "projects" / "encoded-cwd"
+        projects.mkdir(parents=True)
+        (projects / f"{second.session_id}.jsonl").write_text("{}\n")
+        assert not await ClaudeCliAdapter().reattach_session(second.session_id, request)
+        restarted = ClaudeCliAdapter(auth="api")
+        assert await restarted.reattach_session(second.session_id, request)
+        assert restarted._require_session(second.session_id).claude_session_id == second.session_id
+
+    asyncio.run(run())
+
+
+def test_api_key_turn_reports_missing_configuration_without_using_login(monkeypatch):
+    monkeypatch.delenv("ZENBAR_CLAUDE_API_KEY_FILE", raising=False)
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "test-oauth-token")
+    spawn = AsyncMock()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    adapter = ClaudeCliAdapter(auth="api")
+    session = _session()
+    asyncio.run(adapter._run_turn(session, "hello", new_session_id="task-1"))
+    assert asyncio.run(adapter.get_usage()) is None
+    spawn.assert_not_called()
+    session.queue.get_nowait()  # turn started
+    event = session.queue.get_nowait()
+    assert event.type == "failed"
+    assert "ZENBAR_CLAUDE_API_KEY_FILE" in event.message
 
 
 def test_handle_stream_event_assistant_text_emits_agent_status():
@@ -236,7 +365,7 @@ def test_run_turn_retries_with_resume_when_session_id_is_already_in_use():
         session = _session()
         calls: list[list[str]] = []
 
-        async def fake_spawn_and_stream(session_arg, args):
+        async def fake_spawn_and_stream(session_arg, args, input_message=None):
             calls.append(args)
             if "--session-id" in args:
                 return "", False, b"Error: Session ID task-1 is already in use.\n", 1
@@ -269,7 +398,7 @@ def test_run_turn_does_not_retry_a_different_failure():
         session = _session()
         calls: list[list[str]] = []
 
-        async def fake_spawn_and_stream(session_arg, args):
+        async def fake_spawn_and_stream(session_arg, args, input_message=None):
             calls.append(args)
             return "", True, b"Some unrelated error\n", 1
 

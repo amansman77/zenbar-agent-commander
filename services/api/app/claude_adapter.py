@@ -11,9 +11,11 @@ import json
 import os
 import re
 from collections.abc import AsyncIterator
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+from uuid import uuid4
 
 from .cli_adapter_git import compute_workspace_diff, summarize_stderr_for_failure
 from .runtime import RuntimeAdapter, is_default_model_alias
@@ -28,11 +30,19 @@ from .schemas import (
 )
 
 
-def _claude_projects_dir() -> Path:
-    # Where the CLI keeps each session's transcript, as
-    # <projects>/<encoded cwd>/<session id>.jsonl.
-    root = os.getenv("CLAUDE_CONFIG_DIR")
-    return (Path(root).expanduser() if root else Path.home() / ".claude") / "projects"
+_AUTH_SETTINGS = {
+    "api": ("ZENBAR_CLAUDE_API_KEY_FILE", "ANTHROPIC_API_KEY", "API key"),
+    "oauth": ("ZENBAR_CLAUDE_OAUTH_TOKEN_FILE", "CLAUDE_CODE_OAUTH_TOKEN", "OAuth token"),
+}
+_AUTH_OVERRIDES = (
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+)
 
 
 def _claude_bin() -> str:
@@ -115,8 +125,39 @@ class ClaudeCliAdapter(RuntimeAdapter):
 
     stream_in_background = True
 
-    def __init__(self) -> None:
+    def __init__(self, *, auth: Literal["api", "oauth"] | None = None) -> None:
+        self._auth = auth
         self._sessions: dict[str, _ClaudeSession] = {}
+
+    def _config_dir(self) -> Path:
+        if self._auth is not None:
+            # Claude can give a stored gateway login precedence over supplied credentials.
+            zenbar_home = os.getenv("ZENBAR_HOME") or "~/.zenbar"
+            return Path(zenbar_home).expanduser() / f"claude-{self._auth}"
+        return Path(os.getenv("CLAUDE_CONFIG_DIR") or "~/.claude").expanduser()
+
+    def _subprocess_env(self) -> dict[str, str]:
+        env = {**os.environ, "NO_COLOR": "1", "TERM": "dumb"}
+        files = {file_env: env.pop(file_env, "") for file_env, _, _ in _AUTH_SETTINGS.values()}
+        if self._auth is not None:
+            file_env, credential_env, label = _AUTH_SETTINGS[self._auth]
+            credential_file = files[file_env]
+            if not credential_file:
+                raise RuntimeError(f"Set {file_env} on the Zenbar API host")
+            try:
+                credential = Path(credential_file).expanduser().read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeError):
+                raise RuntimeError(f"Cannot read the Claude {label} file configured by {file_env}") from None
+            if not credential:
+                raise RuntimeError(f"The Claude {label} file is empty")
+            for name in _AUTH_OVERRIDES:
+                env.pop(name, None)
+            env[credential_env] = credential
+            env.update(
+                CLAUDE_CONFIG_DIR=str(self._config_dir()),
+                CLAUDE_CODE_SUBPROCESS_ENV_SCRUB="1",
+            )
+        return env
 
     async def list_collaboration_modes(self) -> list[str] | None:
         return ["plan"]
@@ -128,6 +169,8 @@ class ClaudeCliAdapter(RuntimeAdapter):
         return None
 
     async def get_usage(self) -> RuntimeUsageInfo | None:
+        if self._auth == "api":
+            return None  # The session and weekly windows are subscription limits.
         # Standalone status check, deliberately outside any task session --
         # no --session-id/--resume, since it's account-level, not
         # conversation-level. No --cwd override needed either: /usage
@@ -147,7 +190,7 @@ class ClaudeCliAdapter(RuntimeAdapter):
                 *args,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
-                env={**os.environ, "NO_COLOR": "1", "TERM": "dumb"},
+                env=self._subprocess_env(),
                 limit=1024 * 1024 * 20,
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
@@ -174,9 +217,12 @@ class ClaudeCliAdapter(RuntimeAdapter):
             model=None if is_default_model_alias(request.model) else request.model.strip(),
             execution_mode=request.execution_mode,
         )
-        self._sessions[request.task_id] = session
-        asyncio.create_task(self._run_turn(session, request.prompt, new_session_id=request.task_id))
-        return RuntimeSession(session_id=request.task_id, effective_model=session.model or "claude-default")
+        # A task can switch engines and later return to Claude. Each start needs
+        # a new transcript for the conversation context supplied by Zenbar.
+        session_id = str(uuid4())
+        self._sessions[session_id] = session
+        asyncio.create_task(self._run_turn(session, request.prompt, new_session_id=session_id))
+        return RuntimeSession(session_id=session_id, effective_model=session.model or "claude-default")
 
     async def followup_task(
         self, session_id: str, message: str, selected_skill: str | None = None, model: str | None = None
@@ -204,7 +250,7 @@ class ClaudeCliAdapter(RuntimeAdapter):
 
     async def approve_task(self, session_id: str) -> None:
         raise RuntimeError(
-            "Claude tasks run autonomously (--permission-mode bypassPermissions); there is no pending approval to grant."
+            "Claude Code handles tool permissions for headless tasks. There is no pending approval to grant."
         )
 
     async def respond_task(self, session_id: str, request_id: int | str, answers: dict[str, list[str]]) -> None:
@@ -222,8 +268,7 @@ class ClaudeCliAdapter(RuntimeAdapter):
         return session_id in self._sessions
 
     async def reattach_session(self, session_id: str, request: RuntimeStartRequest) -> bool:
-        # The session id is the task id (start_task passes it as
-        # --session-id), and the CLI keeps the whole transcript on disk, so
+        # The CLI keeps the transcript for --session-id on disk, so
         # nothing about the session is lost when this process restarts except
         # this bookkeeping. Rebuilding it lets the next turn `--resume` the
         # same conversation. Before this, every API restart sent the task down
@@ -231,7 +276,7 @@ class ClaudeCliAdapter(RuntimeAdapter):
         # three-message summary instead (2026-10-09, four restarts in a day).
         if session_id in self._sessions:
             return True
-        if "/" in session_id or not any(_claude_projects_dir().glob(f"*/{session_id}.jsonl")):
+        if "/" in session_id or not any((self._config_dir() / "projects").glob(f"*/{session_id}.jsonl")):
             return False
         self._sessions[session_id] = _ClaudeSession(
             working_directory=request.working_directory,
@@ -262,6 +307,15 @@ class ClaudeCliAdapter(RuntimeAdapter):
         # answer, since there's no human present in headless mode to drive
         # the interactive ExitPlanMode approval.
         permission_mode = "plan" if session.execution_mode == "plan" else "bypassPermissions"
+        input_message = None
+        if self._auth == "oauth" and session.execution_mode == "execute":
+            permission_mode = "auto"
+            input_message = {
+                "type": "user",
+                "session_id": new_session_id or session.claude_session_id or "default",
+                "parent_tool_use_id": None,
+                "message": {"role": "user", "content": prompt},
+            }
         base_args = [
             _claude_bin(),
             "--print",
@@ -271,19 +325,22 @@ class ClaudeCliAdapter(RuntimeAdapter):
             "--permission-mode",
             permission_mode,
         ]
+        if input_message is not None:
+            base_args += ["--input-format", "stream-json"]
         if session.model:
             base_args += ["--model", session.model]
+        prompt_args = [] if input_message is not None else [prompt]
         if new_session_id:
-            args = [*base_args, "--session-id", new_session_id, prompt]
+            args = [*base_args, "--session-id", new_session_id, *prompt_args]
         elif session.claude_session_id:
-            args = [*base_args, "--resume", session.claude_session_id, prompt]
+            args = [*base_args, "--resume", session.claude_session_id, *prompt_args]
         else:
-            args = [*base_args, prompt]
+            args = [*base_args, *prompt_args]
 
         await session.queue.put(RuntimeEvent(type="agent_status", message="Claude turn started"))
 
         try:
-            raw_final_text, is_error, stderr_tail, returncode = await self._spawn_and_stream(session, args)
+            raw_final_text, is_error, stderr_tail, returncode = await self._spawn_and_stream(session, args, input_message)
         except FileNotFoundError:
             await session.queue.put(RuntimeEvent(type="failed", message=f"Claude CLI not found at {_claude_bin()}"))
             return
@@ -304,9 +361,11 @@ class ClaudeCliAdapter(RuntimeAdapter):
             # exists; --resume is what actually continues it. Hit for real:
             # a follow-up on a session that predated a restart failed with
             # "Session ID <id> is already in use" instead of just resuming.
-            resume_args = [*base_args, "--resume", new_session_id, prompt]
+            resume_args = [*base_args, "--resume", new_session_id, *prompt_args]
             try:
-                raw_final_text, is_error, stderr_tail, returncode = await self._spawn_and_stream(session, resume_args)
+                raw_final_text, is_error, stderr_tail, returncode = await self._spawn_and_stream(
+                    session, resume_args, input_message
+                )
             except FileNotFoundError:
                 await session.queue.put(RuntimeEvent(type="failed", message=f"Claude CLI not found at {_claude_bin()}"))
                 return
@@ -346,7 +405,9 @@ class ClaudeCliAdapter(RuntimeAdapter):
                 message += f": {reason}"
             await session.queue.put(RuntimeEvent(type="failed", message=message, payload={"stderr": stderr_text}))
 
-    async def _spawn_and_stream(self, session: _ClaudeSession, args: list[str]) -> tuple[str, bool, bytes, int | None]:
+    async def _spawn_and_stream(
+        self, session: _ClaudeSession, args: list[str], input_message: dict[str, Any] | None = None
+    ) -> tuple[str, bool, bytes, int | None]:
         """Runs one Claude CLI invocation to completion, streaming its
         stream-json output into the session's event queue as it goes.
         Split out of _run_turn so a --session-id "already in use" collision
@@ -360,9 +421,10 @@ class ClaudeCliAdapter(RuntimeAdapter):
         proc = await asyncio.create_subprocess_exec(
             *args,
             cwd=session.working_directory,
+            stdin=asyncio.subprocess.PIPE if input_message is not None else None,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            env={**os.environ, "NO_COLOR": "1", "TERM": "dumb"},
+            env=self._subprocess_env(),
             # A single NDJSON line can carry a full tool_call's before/
             # after file content, comfortably past asyncio's 64KiB
             # readline() default -- same ceiling hit for real on Grok
@@ -372,6 +434,9 @@ class ClaudeCliAdapter(RuntimeAdapter):
         session.current_process = proc
         try:
             assert proc.stdout is not None
+            if input_message is not None:
+                assert proc.stdin is not None
+                await self._send_auto_prompt(proc.stdin, proc.stdout, input_message)
             while True:
                 line = await proc.stdout.readline()
                 if not line:
@@ -387,8 +452,46 @@ class ClaudeCliAdapter(RuntimeAdapter):
                 stderr_tail = (await proc.stderr.read())[-2000:]
             returncode = await proc.wait()
         finally:
+            if returncode is None:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
             session.current_process = None
         return raw_final_text, is_error, stderr_tail, returncode
+
+    async def _send_auto_prompt(
+        self, stdin: asyncio.StreamWriter, stdout: asyncio.StreamReader, input_message: dict[str, Any]
+    ) -> None:
+        # Headless Claude can report Manual despite --permission-mode auto.
+        # Apply the SDK's permission-mode control before sending a user prompt.
+        try:
+            async with asyncio.timeout(20):
+                requests = (
+                    {"subtype": "initialize"},
+                    {"subtype": "set_permission_mode", "mode": "auto"},
+                )
+                for request in requests:
+                    request_id = request["subtype"]
+                    message = {"type": "control_request", "request_id": request_id, "request": request}
+                    stdin.write((json.dumps(message) + "\n").encode())
+                    await stdin.drain()
+                    while line := await stdout.readline():
+                        item = json.loads(line)
+                        if item.get("type") != "control_response":
+                            continue
+                        response = item.get("response", {})
+                        if response.get("request_id") == request_id:
+                            if response.get("subtype") != "success":
+                                raise RuntimeError(f"Claude Code rejected {request_id} for automatic permissions")
+                            break
+                    else:
+                        raise RuntimeError("Claude Code exited before automatic permissions were enabled")
+                stdin.write((json.dumps(input_message) + "\n").encode())
+                await stdin.drain()
+        except TimeoutError:
+            raise RuntimeError("Claude Code timed out enabling automatic permissions") from None
+        finally:
+            stdin.close()
 
     async def _handle_stream_event(self, session: _ClaudeSession, item: dict[str, Any]) -> tuple[str, bool] | None:
         """Emits any user-facing event for this stream-json line. Returns

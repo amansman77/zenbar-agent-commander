@@ -4342,7 +4342,10 @@ def test_session_restart_is_mirrored_into_the_conversation():
         )
 
 
-def test_a_conversation_can_continue_on_another_engine():
+@pytest.mark.parametrize(("engine", "label"), [
+    ("claude", "Claude"), ("claude_api", "Claude (API 키)"), ("claude_oauth", "Claude (OAuth)"),
+])
+def test_a_conversation_can_continue_on_another_engine(engine, label):
     # A Codex conversation switched to Claude keeps its worktree and hands the
     # transcript over, with the new message as the only instruction.
     from app.main import orchestrator
@@ -4368,17 +4371,17 @@ def test_a_conversation_can_continue_on_another_engine():
 
         switched = client.post(
             f"/conversations/{conversation['id']}/messages",
-            json={"content": "테스트도 추가해줘", "engine": "claude", "model": "opus"},
+            json={"content": "테스트도 추가해줘", "engine": engine, "model": "opus"},
         )
         assert switched.status_code == 201
 
         with SessionLocal() as db:
             after = get_task(db, task_id)
-            assert (after.engine, after.model, after.profile) == ("claude", "opus", None)
+            assert (after.engine, after.model, after.profile) == (engine, "opus", None)
             assert (after.workspace_path, after.workspace_ref) == (workspace, branch)
             session_id = after.runtime_session_id
-        prompt = orchestrator.adapters["claude"]._requests[session_id].prompt
-        assert "지금까지 Codex(으)로 진행됐고, 이번 요청부터 Claude(으)로 이어집니다" in prompt
+        prompt = orchestrator.adapters[engine]._requests[session_id].prompt
+        assert f"지금까지 Codex(으)로 진행됐고, 이번 요청부터 {label}(으)로 이어집니다" in prompt
         assert "로그인 버그를 고쳐줘" in prompt  # history
         assert prompt.rstrip().endswith("테스트도 추가해줘")  # the only instruction
 
@@ -4386,7 +4389,7 @@ def test_a_conversation_can_continue_on_another_engine():
         switch = [e for e in events if (e.get("payload_json") or {}).get("reason") == "engine_switched"]
         assert switch and switch[0]["payload_json"]["from_engine"] == "codex"
         detail = client.get(f"/conversations/{conversation['id']}").json()
-        assert any("엔진을 Codex에서 Claude(으)로 전환합니다" in m["content"] for m in detail["messages"])
+        assert any(f"엔진을 Codex에서 {label}(으)로 전환합니다" in m["content"] for m in detail["messages"])
 
 
 def test_switching_engine_is_refused_mid_turn_and_for_unknown_engines():

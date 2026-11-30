@@ -249,21 +249,25 @@ describe("App", () => {
   });
 
   describe("conversation detail", () => {
-    it("continues a finished Codex conversation on Claude from the compose bar", async () => {
+    it.each([
+      ["claude", "Claude"],
+      ["claude_api", "Claude (API 키)"],
+      ["claude_oauth", "Claude (OAuth)"],
+    ])("continues a finished Codex conversation on %s from the compose bar", async (engine, label) => {
       fixtures.runtimeEngines = {
-        engines: [{ id: "codex", label: "Codex" }, { id: "claude", label: "Claude" }],
+        engines: [{ id: "codex", label: "Codex" }, { id: engine, label }],
         default_engine: "codex"
       };
       fixtures.runtimeModelsByEngine = {
         codex: { source: "runtime", models: [{ id: "default" }, { id: "gpt-6.2-sol" }] },
-        claude: { source: "runtime", models: [{ id: "default" }, { id: "opus" }, { id: "sonnet" }] }
+        [engine]: { source: "runtime", models: [{ id: "default" }, { id: "opus" }, { id: "sonnet" }] }
       };
       openConversation([], "task-1", { task_engine: "codex", task_model: "gpt-6.2-sol" });
 
       const picker = await screen.findByRole("combobox", { name: "엔진" });
       expect(picker).toHaveValue("codex");
-      fireEvent.change(picker, { target: { value: "claude" } });
-      expect(await screen.findByText(/다음 메시지부터 Claude\(으\)로 전환/)).toBeInTheDocument();
+      fireEvent.change(picker, { target: { value: engine } });
+      expect(await screen.findByText(`다음 메시지부터 ${label}(으)로 전환`)).toBeInTheDocument();
       expect(await screen.findByRole("option", { name: "opus" })).toBeInTheDocument();
 
       fireEvent.change(screen.getByPlaceholderText("메시지를 입력하세요..."), { target: { value: "테스트도 추가해줘" } });
@@ -272,7 +276,7 @@ describe("App", () => {
         const call = fetchMock.mock.calls.find(([url, init]) =>
           new URL(String(url)).pathname.endsWith("/conversations/conv-1/messages") && init?.method === "POST");
         expect(JSON.parse(String(call?.[1]?.body))).toMatchObject({
-          content: "테스트도 추가해줘", engine: "claude", model: "opus"
+          content: "테스트도 추가해줘", engine, model: "opus"
         });
       });
     });

@@ -177,6 +177,37 @@ Zenbar passes local file paths to the runtime on initial requests, follow-ups,
 and session restarts. The runtime must be able to read the API host's attachment
 directory; Zenbar does not parse documents or implement agent execution.
 
+### Claude Code with an API key
+
+Save an Anthropic Console API key in a private file on the Agent Host (mode
+`0600`). Add its absolute path to `services/api/.env.local` and restart the API.
+
+```sh
+ZENBAR_CLAUDE_API_KEY_FILE="$HOME/.zenbar/anthropic-api-key"
+```
+
+Choose **Claude (API 키)** when starting a task or sending the next message in
+an idle conversation. Anthropic bills usage to the API key's account. Zenbar
+reads the file for each turn, so you can rotate the key at the same path.
+API-key sessions use their own Claude Code configuration and history under
+`~/.zenbar/claude-api` (or `$ZENBAR_HOME/claude-api`). Choose **Claude** to use
+your existing host Claude Code configuration and login.
+
+### Claude Code with OAuth
+
+Use Claude Code's `claude setup-token` to provision an OAuth token for the
+Agent Host. Save it in a private file (mode `0600`) and set its absolute path
+in `services/api/.env.local` before restarting the API.
+
+```sh
+ZENBAR_CLAUDE_OAUTH_TOKEN_FILE="$HOME/.zenbar/claude-oauth-token"
+```
+
+Choose **Claude (OAuth)** to use this credential. Claude Code stores this
+engine's settings and session history under `~/.zenbar/claude-oauth` (or
+`$ZENBAR_HOME/claude-oauth`). In execute mode, Claude Code's auto mode reviews
+tool calls before they run. Plan mode uses Claude Code's plan permissions.
+
 ### Running Zenbar as services (launchd)
 
 The day-to-day deployment is three launchd user agents on the Mac, all bound to
