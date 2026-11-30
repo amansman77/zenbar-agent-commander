@@ -94,6 +94,14 @@ session's events. Each event is normalized and persisted by the `repository`
 package, may move the task's status, and is fanned out over SSE
 (`streaming.py` → `GET /tasks/{id}/stream`) to the UI.
 
+**One event consumer per task, bound to a session.** `_start_background_consumer`
+keeps one consumer per task and records which session it reads. A path that
+just opened a session (start, retry, follow-up, restart) replaces a consumer
+still reading the previous one. A task read (`ensure_runtime_stream`) never
+replaces a live consumer, because it can see the session_id from before a
+restart committed. When the old consumer blocked the new one (2026-11-30), a
+restarted turn ran to completion unrecorded, with only idle heartbeats showing.
+
 **Task status.** Runtime events drive the status; the mapping is
 `repository.map_status_from_event`. The two waiting states are deliberately
 distinct and have been conflated before: `waiting_user_input` means the agent

@@ -1655,6 +1655,56 @@ def test_ensure_runtime_stream_noops_without_running_loop(monkeypatch):
     assert calls == []
 
 
+def test_a_new_session_replaces_a_consumer_left_on_the_old_one(monkeypatch):
+    """A consumer still reading a task's previous session used to make the
+    new session's consumer a no-op ("already streaming"), so a restarted
+    follow-up ran unwatched: on 2026-11-30 Codex finished a commit/push/deploy
+    that Zenbar never recorded, showing only the old consumer's heartbeats.
+    A task read, though, must not replace a live consumer: it can carry the
+    session_id from just before a restart committed the new one."""
+    from app.main import orchestrator
+
+    reading: list[str] = []
+    cancelled: list[str] = []
+
+    async def fake_consume_events(task_id: str, session_id: str) -> None:
+        reading.append(session_id)
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append(session_id)
+            raise
+
+    monkeypatch.setattr(orchestrator, "_consume_events", fake_consume_events)
+    monkeypatch.setattr(orchestrator.adapter, "stream_in_background", True)
+    monkeypatch.setattr(orchestrator.adapter, "knows_session", lambda session_id: True)
+
+    async def scenario() -> None:
+        orchestrator._start_background_consumer("task-switch", "old-thread")
+        await asyncio.sleep(0)
+        orchestrator._start_background_consumer("task-switch", "new-thread")
+        await asyncio.sleep(0)
+        assert reading == ["old-thread", "new-thread"]
+        assert cancelled == ["old-thread"]
+
+        # Same session again, or a read with the pre-restart id: no change.
+        orchestrator._start_background_consumer("task-switch", "new-thread")
+        orchestrator.ensure_runtime_stream("task-switch", "old-thread")
+        await asyncio.sleep(0)
+        assert reading == ["old-thread", "new-thread"]
+        assert not orchestrator._stream_tasks["task-switch"].done()
+
+        current = orchestrator._stream_tasks["task-switch"]
+        current.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await current
+        await asyncio.sleep(0)  # done callbacks run on the next loop pass
+        assert "task-switch" not in orchestrator._stream_tasks
+        assert "task-switch" not in orchestrator._stream_sessions
+
+    asyncio.run(scenario())
+
+
 def test_followup_task_starts_background_consumer_for_streaming_adapters(monkeypatch):
     """followup_task mints a brand-new session_id on every call, so -- like
     start_task and retry_task, which it otherwise mirrors -- it must spawn a

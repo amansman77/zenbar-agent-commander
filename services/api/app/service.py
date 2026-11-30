@@ -104,6 +104,11 @@ class TaskOrchestrator:
         self._launching_followups: set[str] = set()
         self._background_tasks: set[asyncio.Task[None]] = set()
         self._stream_tasks: dict[str, asyncio.Task[None]] = {}
+        # The session each _stream_tasks entry is reading. One consumer per
+        # task is the rule, but a task changes session (a restart, an engine
+        # switch), and a consumer still reading the old one must not count as
+        # "already streaming" the new one -- see _start_background_consumer.
+        self._stream_sessions: dict[str, str] = {}
         # codex-rs has no watchdog of its own for a backgrounded shell/PTY
         # process (unified_exec) that nobody ever polls again -- confirmed by
         # reading process_manager.rs, 2026-08-31: it only exposes explicit
@@ -203,6 +208,10 @@ class TaskOrchestrator:
         except RuntimeError:
             # Called from a sync context without an active event loop.
             return
+        # Any live consumer is left alone here, even one on another session:
+        # this runs on every task read, and a read can see the session_id from
+        # just before a restart committed the new one. Replacing a consumer is
+        # for the paths that just opened a session (start, retry, follow-up).
         existing = self._stream_tasks.get(task_id)
         if existing is not None and not existing.done():
             return
@@ -216,18 +225,29 @@ class TaskOrchestrator:
     ) -> None:
         existing = self._stream_tasks.get(task_id)
         if existing is not None and not existing.done():
-            return
+            if self._stream_sessions.get(task_id) == session_id:
+                return
+            # The task has moved to another session, and nothing will ever
+            # arrive on the one this consumer reads. Keeping it meant the new
+            # session got no consumer at all: on 2026-11-30 a follow-up was
+            # restarted on a fresh Codex thread, Codex did the whole
+            # commit/push/deploy, and Zenbar recorded none of it -- only the
+            # old consumer's idle heartbeats, until the stuck-session watchdog
+            # was minutes from running the deploy a second time.
+            existing.cancel()
         if loop is None:
             loop = asyncio.get_running_loop()
         runner = loop.create_task(self._consume_events(task_id, session_id))
         self._background_tasks.add(runner)
         self._stream_tasks[task_id] = runner
+        self._stream_sessions[task_id] = session_id
 
         def _cleanup(completed: asyncio.Task[None]) -> None:
             self._background_tasks.discard(completed)
             current = self._stream_tasks.get(task_id)
             if current is completed:
                 self._stream_tasks.pop(task_id, None)
+                self._stream_sessions.pop(task_id, None)
 
         runner.add_done_callback(_cleanup)
 
@@ -392,6 +412,7 @@ class TaskOrchestrator:
     def delete_task(self, db: Session, task: Task) -> None:
         """Cancel background streaming, deregister/clean up worktree, and remove task record."""
         stream_task = self._stream_tasks.pop(task.id, None)
+        self._stream_sessions.pop(task.id, None)
         if stream_task is not None and not stream_task.done():
             stream_task.cancel()
         repo_path = task.project.repo_path if task.project else None
@@ -1210,6 +1231,7 @@ class TaskOrchestrator:
         # have one" guard would otherwise see this not-yet-returned task and
         # skip spawning the new one -- so it has to be cleared first.
         self._stream_tasks.pop(task_id, None)
+        self._stream_sessions.pop(task_id, None)
 
         async def _recover() -> None:
             with SessionLocal() as db:
